@@ -20,3 +20,5 @@ Thumbs.db
 .vscode/
 
 amc1306/results/
+
+fpga/sim_run/

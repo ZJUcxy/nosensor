@@ -157,4 +157,33 @@ target=1000 rpm/4 对极，第 100 拍到达 66.666 Hz）：
    （无扰切换见 docs/04 §3.4），切换逻辑不在本模块内；
 5. `target_rpm` 运行中可改（频率封顶跟随），但阶跃下调会引起转速突降，实际使用
    建议恒定；
+
+---
+
+# FPGA 模块：I/f 强拖（if_drag_fsm，三段式 + 已仿真验证）
+
+`rtl/if_drag_fsm.v` 是与 `nosensor/rtl/if_drag.v` **接口、行为、内部信号名完全一致**
+的三段式状态机写法（第一段状态/数据通路寄存器、第二段次态组合、第三段 Moore 输出），
+并沿用两级流水除法器（A 拍比较/B 拍减法，256 MHz 无时序压力）。
+`rtl/if_drag_opt.v` 为同行为的中间版本（两级流水、单 always 描述）。
+
+## 仿真验证（Vivado 2022.2 xsim 实跑通过）
+
+```bash
+cd fpga
+mkdir sim_run && cd sim_run
+xvlog ..\rtl\if_drag_fsm.v ..\tb\tb_if_drag_fsm_equiv.v ..\tb\tb_if_drag_hold.v
+xelab tb_if_drag_fsm_equiv -s eq_snap   && xsim eq_snap   -tclbatch run.tcl
+xelab tb_if_drag_hold       -s hold_snap && xsim hold_snap -tclbatch run.tcl
+# run.tcl 内容：run all / quit
+```
+
+| 验证 | 结论 |
+|---|---|
+| 等价性（nosensor 原 tb 全部用例：载波时序、斜率 0 定位保持、一拍到 1000 rpm 的 frac 79250/64750、中拍改电流延迟一拍、8180+21→9 回绕、反向 10−21→8181、+1 rpm/拍慢爬坡） | **PASS** |
+| **到达目标后保持**：slope=25000000 一拍到 1000 rpm，连续 2000 个载波周期逐拍镜像比对 | **PASS**：`spd` 恒 1000；theta 每拍前进 21/22 LSB 持续输出；检查点 k=100/500/777/2000 → 2584/3130/989/3130 与 frac 50000/62500/77250/62500 全部精确命中；回绕恒在 0~8191 |
+
+结论：**使能后模块升到目标转速即保持（`approach()` 封顶，无爬行），且电角度不会因
+到达目标而停止——每个载波周期都执行角度除法并输出新角**（1000 rpm 下平均 21.8453
+LSB/拍，余数由 `frac` 保留，长期零漂移）。
 6. slope ≤ 800 Hz/s（Q8.8 ≤ 204800）范围内精度无损失，超出也可用但建议核对。
