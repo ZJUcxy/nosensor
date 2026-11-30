@@ -43,36 +43,42 @@ u_beta  = ud * sin(theta) + uq * cos(theta)
 ## 时序
 
 - 内部 `256e6 / 25e3 = 10240` 分频；`cnt == 0` 时锁存 `ud/uq/theta` 并启动 CORDIC。
-- CORDIC：16 级迭代，每级 1 拍（见下文）。
+- CORDIC：16 级迭代 + **3 拍**末级象限流水（见下），`done_o` 与 `sin_o`/`cos_o` 同拍。
 - 其后对四次 `s32×Q1.31` 乘法做流水，再 `u_alpha` 减/输出、`u_beta` 加/输出并拉高 `done_o`。
-- **每拍组合路径**：一级 16×16 DSP48E1，或一条 64 位加减进位链；`u_alpha_o` / `u_beta_o` / `done_o` 全部寄存。
-- 整段计算远小于一个 40 µs 载波周期（10240 拍），结果在载波内提前就绪并保持到下一拍更新。
+- **每拍组合路径**：一级 16×16 DSP48E1，或一条加减进位链，或纯 mux；输出全部寄存。
+- 整段计算远小于一个 40 µs 载波周期（10240 拍）。
 
 ### 时序优化说明（opa 乘法链路）
 
-**问题**：初版在 `ST_MUL_*` 一拍内完成 `opa * opb`（32×32 → 64），综合为约 4 个 DSP48 + 加法树，在 256 MHz（周期 3.906 ns）下从 `opa_reg` 出发的路径 setup 违例。
+**问题**：初版在 `ST_MUL_*` 一拍内完成 `opa * opb`（32×32 → 64），综合为约 4 个 DSP48 + 加法树，在 256 MHz 下从 `opa_reg` 出发 setup 违例。
 
-**改法**（接口 / 定点语义不变）：
+**改法**：四路 **16×16** 部分积寄存 → **3 拍**移位累加；换操作数插 `*_LD` 空拍。接口 / Q1.31 / `>>>31`+`sat` 不变。
 
-1. 将操作数拆成 `ah/al`、`bh/bl`，并行四路 **16×16** 部分积（`w_ll/w_lh/w_hl/w_hh` → 推断 **4×DSP48E1**），结果寄存。  
-2. 再用 **3 拍** 做移位累加：`ll + (lh<<16)` → `+ (hl<<16)` → `+ (hh<<32)`，每拍一条 64 位进位链，写入 `prod` / `prod2`。  
-3. 换操作数后插入 `*_LD` 空拍，保证 `opa/opb` 稳定后再采部分积。
+### 时序优化说明（CORDIC 末级象限修正）
 
-功能仿真 `tb_anti_park` 仍 **PASS**，误差与改前同量级（仍远小于 `TOL=200000`）。
+**问题**：OOC 布线后最差路径曾为 `u_cordic/y_r_reg` → `sin_o_reg`（约 13 级逻辑、多级 CARRY4）：末拍在同一拍完成 `y±x_shift` / `x±y_shift`、取负与 `quad` mux。
+
+**改法**（`rtl/cordic_sincos.v`，端口与 Q1.31 不变）：
+
+1. **拍 A**（`stage==15`）：寄存四个加减候选 `y±x_shift`、`x±y_shift`；`busy` 保持。  
+2. **拍 B**：四路取负各自打拍。  
+3. **拍 C**：纯象限 mux 写 `sin_o`/`cos_o`，**同拍**拉高 `done_o`，然后清 `busy`。
+
+总延迟约 **16+3** 拍（256 MHz 下仍 ≪ 40 µs）。`motor_ctrl_core` 仍用 `start`/`done` 握手，并以 `calc_cnt>=300` 兜底，多 3 拍不影响。
+
+回归：`sim/tb_cordic_sincos.v`、`sim/tb_anti_park.v` 均 **PASS**。
 
 ### OOC 实现时序（Vivado 2022.2 / xc7k325tffg900-2）
 
-约束：`create_clock -period 3.906`（见 `anti_park_ooc.xdc`）。流程：`synth_design -mode out_of_context` → `opt/place/phys_opt/route`（独立工程式 OOC，非本仓库 block design）。
+约束：`create_clock -period 3.906`（`anti_park_ooc.xdc`）。流程：`synth_design -mode out_of_context` → `opt/place/phys_opt/route`。
 
-| 项 | 结果 |
-|----|------|
-| 全局 WNS / TNS（setup） | **−0.086 ns / −0.352 ns**（12 个 failing endpoints） |
-| 最差路径 | `u_cordic/y_r_reg[16]` → `u_cordic/sin_o_reg[23]`（软核末级，逻辑级数约 13，datapath ≈ 3.99 ns） |
-| **opa → 部分积 DSP** | **MET**，最差约 **+0.28 ns**（目标违例路径已消除） |
-| acc / prod 累加通路 | **MET**（acc 约 +0.70 ns，prod 约 +1.30 ns） |
-| 资源（OOC） | LUT ≈ 991，FF ≈ 687，**DSP48E1 = 4** |
+| 项 | 结果（CORDIC 流水后） |
+|----|----------------------|
+| 全局 WNS / TNS（setup） | **+0.312 ns / 0**（**0** failing endpoints） |
+| 最差路径 | `opa_reg[5]` → `w_lh/A[5]`（16×16 DSP 入口，logic levels 0，datapath ≈ 0.85 ns） |
+| Timing constraints | **Met** |
 
-说明：剩余微负 WNS 全部落在 **未改动的** `rtl/cordic_sincos.v` 最终 sin/cos 更新路径上，与本次 opa 乘法优化无关；anti_park 乘法/累加链路在 256 MHz 下已满足。
+此前象限末级违例已消除；乘法 DSP 路径仍为最紧但为正裕量。
 
 ### 端口命名注意（未改代码）
 
@@ -136,10 +142,10 @@ git log --oneline --follow -- rtl/fxp_pkg.vh
 
 理由：
 
-1. `rtl/cordic_sincos.v` 已是完整 **Sin/Cos** 软核：16 级 `atan` 表迭代，`start_i` 启动，`done_o` 一拍完成脉冲，输出 Q1.31 `sin_o`/`cos_o`。
-2. 仓库中 **无** `.xci` / CORDIC IP 工程依赖；现有 `motor_ctrl_core` 同样直接例化该软核。
-3. 时序裕量充足：16 级 × 1 拍/级 ≈ **16 拍**；在 256 MHz 下约 **62.5 ns**，远小于 25 kHz 载波周期 **40 µs**（约 10240 拍），反 Park 后续乘加也可在载波内完成。
-4. `sim/tb_anti_park.v` 已用该软核在 xsim 下对照浮点黄金参考通过（容差覆盖 CORDIC 近似误差）。
+1. `rtl/cordic_sincos.v` 已是完整 **Sin/Cos** 软核：16 级迭代 + 3 拍末级象限流水，`start_i` 启动，`done_o` 与 `sin_o`/`cos_o` 同拍，输出 Q1.31。
+2. 仓库中 **无** `.xci` / CORDIC IP 工程依赖；现有 `motor_ctrl_core` 同样直接例化该软核（100 MHz 域握手不变）。
+3. 时序裕量充足：约 **19 拍** @ 256 MHz ≈ **74 ns**，远小于 25 kHz 载波 **40 µs**；OOC 布线 **WNS≈+0.31 ns**。
+4. `sim/tb_cordic_sincos.v` / `sim/tb_anti_park.v` 已通过。
 
 因此 **anti_park 保持例化软核即可**；下述 IP 配置仅作可选替换备忘，非当前构建要求。
 
