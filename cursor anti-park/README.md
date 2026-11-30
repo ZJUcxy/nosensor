@@ -2,6 +2,8 @@
 
 256 MHz 时钟、25 kHz 载波节拍的反 Park 模块。复用仓库软核 `rtl/cordic_sincos.v` 与定点头文件 `rtl/fxp_pkg.vh`，乘法按 DSP48 可推断形式分拍，加减与输出全部打拍。
 
+单独拿到其它 Vivado 工程使用时，见 **[PORTING.md](./PORTING.md)**（必带文件、顶层例化、CORDIC 握手、换 IP/改时钟、检查清单）。
+
 ## 模块接口
 
 | 信号 | 方向 | 位宽 | 说明 |
