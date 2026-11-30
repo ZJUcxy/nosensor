@@ -44,9 +44,35 @@ u_beta  = ud * sin(theta) + uq * cos(theta)
 
 - 内部 `256e6 / 25e3 = 10240` 分频；`cnt == 0` 时锁存 `ud/uq/theta` 并启动 CORDIC。
 - CORDIC：16 级迭代，每级 1 拍（见下文）。
-- 其后状态机分拍：`ud·cos` → `uq·sin` → 减法 → `u_alpha` 输出 → `ud·sin` → `uq·cos` → 加法 → `u_beta` 输出并拉高 `done_o`。
-- **每拍至多一条乘（DSP48）或一条加减进位链**；`u_alpha_o` / `u_beta_o` / `done_o` 全部寄存器输出。
-- 整段计算远小于一个 40 µs 载波周期，结果在载波内提前就绪并保持到下一拍更新。
+- 其后对四次 `s32×Q1.31` 乘法做流水，再 `u_alpha` 减/输出、`u_beta` 加/输出并拉高 `done_o`。
+- **每拍组合路径**：一级 16×16 DSP48E1，或一条 64 位加减进位链；`u_alpha_o` / `u_beta_o` / `done_o` 全部寄存。
+- 整段计算远小于一个 40 µs 载波周期（10240 拍），结果在载波内提前就绪并保持到下一拍更新。
+
+### 时序优化说明（opa 乘法链路）
+
+**问题**：初版在 `ST_MUL_*` 一拍内完成 `opa * opb`（32×32 → 64），综合为约 4 个 DSP48 + 加法树，在 256 MHz（周期 3.906 ns）下从 `opa_reg` 出发的路径 setup 违例。
+
+**改法**（接口 / 定点语义不变）：
+
+1. 将操作数拆成 `ah/al`、`bh/bl`，并行四路 **16×16** 部分积（`w_ll/w_lh/w_hl/w_hh` → 推断 **4×DSP48E1**），结果寄存。  
+2. 再用 **3 拍** 做移位累加：`ll + (lh<<16)` → `+ (hl<<16)` → `+ (hh<<32)`，每拍一条 64 位进位链，写入 `prod` / `prod2`。  
+3. 换操作数后插入 `*_LD` 空拍，保证 `opa/opb` 稳定后再采部分积。
+
+功能仿真 `tb_anti_park` 仍 **PASS**，误差与改前同量级（仍远小于 `TOL=200000`）。
+
+### OOC 实现时序（Vivado 2022.2 / xc7k325tffg900-2）
+
+约束：`create_clock -period 3.906`（见 `anti_park_ooc.xdc`）。流程：`synth_design -mode out_of_context` → `opt/place/phys_opt/route`（独立工程式 OOC，非本仓库 block design）。
+
+| 项 | 结果 |
+|----|------|
+| 全局 WNS / TNS（setup） | **−0.086 ns / −0.352 ns**（12 个 failing endpoints） |
+| 最差路径 | `u_cordic/y_r_reg[16]` → `u_cordic/sin_o_reg[23]`（软核末级，逻辑级数约 13，datapath ≈ 3.99 ns） |
+| **opa → 部分积 DSP** | **MET**，最差约 **+0.28 ns**（目标违例路径已消除） |
+| acc / prod 累加通路 | **MET**（acc 约 +0.70 ns，prod 约 +1.30 ns） |
+| 资源（OOC） | LUT ≈ 991，FF ≈ 687，**DSP48E1 = 4** |
+
+说明：剩余微负 WNS 全部落在 **未改动的** `rtl/cordic_sincos.v` 最终 sin/cos 更新路径上，与本次 opa 乘法优化无关；anti_park 乘法/累加链路在 256 MHz 下已满足。
 
 ### 端口命名注意（未改代码）
 
